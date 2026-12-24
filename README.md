@@ -16,38 +16,48 @@ Hospital readmissions within 30 days are costly, often preventable, and a key qu
 
 ## Key Techniques
 
-- **ICD-9 code grouping** — 900+ raw diagnosis codes mapped to 10 clinical disease categories, reducing feature dimensionality while retaining all three diagnosis columns
-- **Random oversampling** — Training set resampled to 3:1 class ratio to address the 9:1 class imbalance
-- **Threshold optimization** — Decision threshold swept across the precision-recall curve; default 0.5 is suboptimal for imbalanced medical data
+- **Patient-level train/test split** — `GroupShuffleSplit` on `patient_nbr` so no patient appears in both train and test (verified: 0 overlapping patients). Many patients have multiple encounters, and a row-level split lets the model see the same person at test time.
+- **Leak-free oversampling** — `RandomOverSampler` (3:1 majority:minority) runs inside an `imblearn` pipeline, so it is applied only when fitting — on each CV training fold during tuning, never on validation folds or the test set
+- **ICD-9 code grouping** — 900+ raw diagnosis codes mapped into broad clinical disease categories, reducing feature dimensionality while retaining all three diagnosis columns
+- **Threshold optimization** — Decision threshold swept across 0.05–0.95; default 0.5 is not necessarily optimal for imbalanced medical data
 - **HistGradientBoosting** — sklearn's fast native gradient boosting with built-in class weighting
-- **RandomizedSearchCV** — Hyperparameter search (20 candidates × 5-fold CV) over both Random Forest and HistGradientBoosting
+- **RandomizedSearchCV** — Hyperparameter search (20 candidates × 5-fold stratified CV, optimizing F1) over both Random Forest and HistGradientBoosting
 
 ---
 
 ## Results
 
-Evaluated on a held-out test set of 20,354 encounters (11.2% positive).
+Evaluated on a held-out, patient-disjoint test set of 20,153 encounters (10.7% positive).
 
 | Model | Accuracy | Precision | Recall | F1 | ROC-AUC |
 |---|---|---|---|---|---|
-| **Random Forest (tuned + opt. threshold)** | 0.7468 | 0.2059 | 0.4443 | **0.2814** | 0.6701 |
-| HistGradient Boosting (baseline) | 0.6600 | 0.1814 | **0.5830** | 0.2768 | **0.6827** |
-| Random Forest (baseline) | 0.6795 | 0.1848 | 0.5487 | 0.2764 | 0.6708 |
-| HistGradBoost (tuned + opt. threshold) | 0.7452 | 0.2009 | 0.4311 | 0.2740 | 0.6607 |
-| Decision Tree (baseline) | 0.6091 | 0.1654 | 0.6187 | 0.2610 | 0.6509 |
-| Logistic Regression (baseline) | 0.6573 | 0.1698 | 0.5328 | 0.2576 | 0.6493 |
+| **HistGradient Boosting (baseline)** | 0.6599 | 0.1711 | 0.5686 | **0.2630** | **0.6687** |
+| Random Forest (tuned + opt. threshold) | 0.7401 | **0.1875** | 0.4305 | 0.2612 | 0.6572 |
+| HistGradBoost (tuned + opt. threshold) | 0.7291 | 0.1832 | 0.4449 | 0.2596 | 0.6587 |
+| Random Forest (baseline) | 0.6523 | 0.1630 | 0.5458 | 0.2510 | 0.6524 |
+| Decision Tree (baseline) | 0.6328 | 0.1601 | **0.5746** | 0.2504 | 0.6457 |
+| Logistic Regression (baseline) | 0.6621 | 0.1590 | 0.5049 | 0.2418 | 0.6357 |
 
-The tuned Random Forest achieved the best F1 (0.281 vs. 0.258 for logistic regression). Baseline HistGradientBoosting offers the best ranking ability (ROC-AUC 0.683) and highest recall (58%), making it the stronger choice when catching readmissions matters more than precision. Overall, structured EHR features provide modest predictive signal for 30-day readmission, consistent with how difficult this problem is in practice.
+Baseline HistGradientBoosting gives the best F1 (0.263), the best ROC-AUC (0.669), and 57% recall. Tuning plus threshold optimization trades recall for precision and accuracy but does not improve F1 — the top three models are within 0.004 F1 of each other. Average precision is ~0.20 against a no-skill baseline of 0.107. Overall, structured EHR features provide modest but real predictive signal for 30-day readmission, consistent with how difficult this problem is in practice.
 
 ![Precision-recall curves](plots/precision_recall_curves.png)
 
-Top predictors (tuned Random Forest): number of prior inpatient visits, number of lab procedures, number of medications, discharge disposition, and time in hospital.
+Top predictors (tuned Random Forest): number of prior inpatient visits, discharge disposition, number of lab procedures, number of medications, and time in hospital.
+
+### Fixing data leakage
+
+An earlier version of this pipeline reported cross-validated F1 of ~0.63 during tuning, far above its test F1 of ~0.28. Two sources of leakage caused this:
+
+1. **Oversampling before cross-validation.** The training set was oversampled once, globally, before `RandomizedSearchCV`, so duplicated minority rows landed in both the training and validation sides of each CV fold.
+2. **Encounter-level split.** The same `patient_nbr` could appear in both train and test.
+
+After moving oversampling inside the pipeline and splitting by patient, best CV F1 is **0.273** (Random Forest) and **0.278** (HistGradientBoosting) — now in line with test F1 (~0.26), so the validation scores are an honest guide for model selection. Test metrics are slightly lower than before because the test set no longer contains patients seen during training.
 
 ### Limitations and next steps
 
-- **Oversampling before cross-validation inflated tuning scores.** Cross-validated F1 during the search (~0.63) far exceeded test F1 (~0.28), because duplicated minority rows appear in both training and validation folds. Oversampling inside each fold (e.g. an `imblearn` pipeline) would give honest validation scores and better hyperparameter selection.
-- **Encounter-level split.** Patients with multiple encounters can appear in both train and test; grouping the split by `patient_nbr` would give a more realistic estimate.
-- **Threshold tuned on the test set.** A separate validation split would avoid slightly optimistic thresholded metrics.
+- **Threshold tuned on the test set.** A separate validation split (or tuning the threshold within CV) would avoid slightly optimistic thresholded metrics.
+- **Modest signal.** ROC-AUC of ~0.67 limits standalone use; the model is better suited as one input to clinical decision support than as an autonomous classifier.
+- **Dated data.** The dataset covers 1999–2008 and may not reflect current care practices; features like race may encode access patterns rather than clinical risk.
 
 ---
 
@@ -83,7 +93,7 @@ Place the file in `data/diabetic_data.csv` before running the notebook.
 pip install -r requirements.txt
 ```
 
-Open and run `notebooks/hospital_readmission_project.ipynb`. All plots save to `plots/`.
+Open and run `notebooks/hospital_readmission_project.ipynb` (requires `imbalanced-learn`, included in `requirements.txt`). Plots save to a `plots/` folder relative to the directory Jupyter is launched from. Full run time is roughly 10 minutes on a 4-core machine, mostly hyperparameter search.
 
 ---
 
